@@ -17,6 +17,7 @@ authors:
   - name: Rui Zhou
     affiliation: Centre for Actuarial Studies, Department of Economics, University of Melbourne, Australia
 bibliography: references.bib
+toc-depth: 4
 output:
   html_document:
     toc: true
@@ -27,4 +28,1535 @@ editor_options:
   markdown:
     wrap: 72
 ---
-This is the home page for the code replicating the modelling and visualisation results for the paper Beyond pairwise correlation: capturing nonlinear and higher-order dependence with distance statistics, submitted to the 2026 All Actuaries Summit in Melbourne, Australia. In the paper, we introduce several distance-based dependence statistics, including the Hellinger correlation [@geenens2022hellinger], distance covariance [@szekely2007measuring], joint distance covariance [@chakraborty2019distance], and the (multivariate) auto-distance correlation function for time series applications [@fokianos2018testing, @zhou2012measuring]. The illustrations for the Hellinger correlation, distance covariance, and the (multivariate) auto-distance correlation function are implemented in `R` and can be viewed by clicking [here](r_illust.qmd) or the `R` page at the top. The illustration for joint distance covariance is implemented in `Python` and can be assessed [here](jdcov.qmd) or by clicking the `Python` page at the top.
+
+This page contains the code replicating the modelling and visualisation
+results for the paper Beyond pairwise correlation: capturing nonlinear
+and higher-order dependence with distance statistics, submitted to the
+2026 All Actuaries Summit in Melbourne, Australia. In the paper, we
+introduce several distance-based dependence statistics, including the
+Hellinger correlation [@geenens2022hellinger], distance covariance
+[@szekely2007measuring], and joint distance covariance
+[@chakraborty2019distance]. All of the illustrations are implemented in
+`R`.
+
+```{r, read_libraries, echo = FALSE, output = FALSE}
+# Loading required libraries
+library(ggplot2)
+library(patchwork)
+library(dplyr)
+library(TOSTER)
+library(plotly)
+library(copula)
+library(latex2exp)
+library(pdist)
+library(quantmod)
+library(tseries)
+library(rugarch)
+library(vars)
+library(urca)
+library(HellCor)
+source("vis_functions.R")
+```
+
+# 2. What's wrong with pairwise correlation? Review and illustrations
+
+This section provides the code for the figures and statistics in Section
+2 of the paper, as well as the data generation process for the simulated
+data.
+
+## 2.1 Uncorrelatedness does not characterise independence
+
+Our first motivating example involves the birth and death rate data from
+different countries in the first trimester of 2020
+[@CIA_WorldFactbook_worlddemographics]. This example is to illustrate
+that correlations are inherently for linear and monotonic relationships
+and hence a 0 correlation does not mean independence, and a small value
+does not necessarily means the actual dependence relationship is weak.
+
+The birth and death rates are measured as the numbers of births and
+deaths per 1000 individuals, respectively, across 229 countries. The
+data can be loaded through the `HellCor` package in `R`.
+
+#### Figure 2.1 {.unnumbered}
+
+```{r, birth_vs_death_rate_plot}
+# Load birth vs death rate data
+data("worlddemographics")
+
+# Transform the data into ranks
+worlddemographics_rank <- worlddemographics |>
+  transform(
+    FDeath = rank(Death.Rate.Pop) / (nrow(worlddemographics) + 1),
+    FBirth = rank(Birth.Rate.Pop) / (nrow(worlddemographics) + 1)
+  )
+
+# Plotting both the raw data (p1) and the ranks (p2) out
+p1 <- ggplot(worlddemographics, aes(x = Death.Rate.Pop, y = Birth.Rate.Pop)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(
+    x = "Death rate per 1000 individuals",
+    y = "Birth rate per 1000 individuals"
+  ) +
+  theme_minimal()
+
+p2 <- ggplot(worlddemographics_rank, aes(x = FDeath, y = FBirth)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(
+    x = "Rank of death rate per 1000 individuals",
+    y = "Rank of birth rate per 1000 individuals"
+  ) +
+  theme_minimal()
+
+p1 + p2
+```
+
+The corresponding correlation coefficients, and the corresponding
+$p$-values with the null hypothesis $$\begin{aligned}
+H_0 &: \theta=0,\\
+H_1 &: \theta\neq0,
+\end{aligned}$$ for
+$\theta\in\{r \text{ (Pearson)}, \rho \text{ (Spearman)}, \tau \text{ (Kendall)}\}$
+are given by
+
+```{r, birthvdeath_compute_corr, warning = FALSE}
+# Getting raw data for birth and death
+birth_raw <- worlddemographics$Birth.Rate.Pop
+death_raw <- worlddemographics$Death.Rate.Pop
+
+set.seed(123) # This is for bootstrap test for correlation
+cor_matrix_birth_death <- rbind(
+  correlation = c(
+    TOSTER::boot_cor_test(birth_raw, death_raw, R = 5000)$estimate,
+    TOSTER::boot_cor_test(birth_raw, death_raw, method = "spearman", R = 5000)$estimate,
+    TOSTER::boot_cor_test(birth_raw, death_raw, method = "kendall", R = 5000)$estimate
+  ),
+  p_value = c(
+    # p-val for Pearson's corr needs boostrap here
+    # As the null of the t-test assumed bivariate normal,
+    # which is not necessarily true in this case.
+    TOSTER::boot_cor_test(birth_raw, death_raw, R = 5000)$p.value,
+    TOSTER::boot_cor_test(birth_raw, death_raw, method = "spearman", R = 5000)$p.value,
+    TOSTER::boot_cor_test(birth_raw, death_raw, method = "kendall", R = 5000)$p.value
+  )
+)
+
+colnames(cor_matrix_birth_death) <- c("Pearson", "Spearman", "Kendall")
+cor_matrix_birth_death
+```
+
+## 2.2 Correlation is inherently pairwise and cannot detect higher-order dependence
+
+The other example is used to illustrate that the correlation is
+inherently pairwise, and it cannot detect association when the
+underlying association exist when they considered jointly. For this
+example, there are two business lines where we have the motor line with
+the following components: \begin{equation*}
+      \mathbf{X}=(X_1,X_2,X_3)=\text{(vehicle repair cost, bodily injury liability, claims handling cost)},
+\end{equation*} and $Y$ denotes the medical claim cost recorded under
+another line of business. The data is simulated using the following code
+(the same code is given in Appendix C.2 of the paper)
+
+```{r, multi_line_data_generation}
+set.seed(123)
+n <- 5000
+
+U1 <- runif(n) # latent for vehicle repair
+U2 <- runif(n) # latent for bodily injury liability
+U3 <- runif(n) # latent for claims handling
+
+# latent for medical claims - it depends on both 
+# vehicle damage and bodily injury
+C <- (U1 + U2) %% 1 
+
+# Independently distributed in Gamma
+X1 <- qgamma(U1, shape = 2.5, scale = 2000)
+X2 <- qgamma(U2, shape = 3.0, scale = 3000)
+
+# Gamma as well, but dependends on (X1, X2)
+Y <- qgamma(C, shape = 2.2, scale = 2500)
+
+# Here we have claims handling cost, and there are two types of claim:
+# Severity driven: handling cost goes up with medical cost (C)
+# Review driven: handling cost higher for smaller medical cost (1-C)
+p <- 0.50
+R <- rbinom(n, size = 1, prob = p)
+W <- ifelse(R == 1, C, 1 - C)
+
+X3 <- qgamma(W, shape = 2.0, scale = 1200)
+
+multi_line_dat <- data.frame(X1,X2,X3,Y)
+```
+
+Below we apply some exploratory data analysis. First, we look at the
+distribution of each of the claim costs. As expected, all of the shape
+looks like a $\Gamma$-distribution:
+
+#### Figure 2.2 {.unnumbered}
+
+```{r, multi_line_univariate_plots}
+par(mfrow = c(2,3))
+
+# Histogram for each of the claim costs
+hist(multi_line_dat$X1, main = "X1: Vehicle repair cost", xlab = "Loss", col = "grey")
+hist(multi_line_dat$X2, main = "X2: Bodily injury liability", xlab = "Loss", col = "grey")
+hist(multi_line_dat$X3, main = "X3: Claims handling cost", xlab = "Loss", col = "grey")
+hist(multi_line_dat$Y, main = "Y: Medical claim cost", xlab = "Loss", col = "grey")
+
+# Boxplot for log claim components
+boxplot(log(multi_line_dat[, c("X1","X2","X3","Y")]),
+        main = "Log-scale boxplots of claim components")
+```
+
+Then, we apply bivariate analysis. First, we plot the scatter plots for
+each pair of the variables using their ranks. Here ranks are used to
+reveal the dependence structure between the pairs.
+
+#### Figure 2.3 {.unnumbered}
+
+```{r, multi_line_cross_plot}
+# plot the scatterplots on the ranks for each claim variable
+Fx1 <- ecdf(multi_line_dat$X1)(multi_line_dat$X1)
+Fx2 <- ecdf(multi_line_dat$X2)(multi_line_dat$X2)
+Fx3 <- ecdf(multi_line_dat$X3)(multi_line_dat$X3)
+Fy  <- ecdf(multi_line_dat$Y)(multi_line_dat$Y)
+
+par(mfrow = c(2,2))
+plot(Fx1, Fy, pch = 16, cex = 0.35,
+     xlab = "Empirical CDF of X1", ylab = "Empirical CDF of Y",
+     main = "Medical claim (Y) vs vehicle damage (X1)")
+
+plot(Fx2, Fy, pch = 16, cex = 0.35,
+     xlab = "Empirical CDF of X2", ylab = "Empirical CDF of Y",
+     main = "Medical claim (Y) vs bodily injury (X2)")
+
+plot(Fx2, Fx1, pch = 16, cex = 0.35,
+     xlab = "Empirical CDF of X2", ylab = "Empirical CDF of X1",
+     main = "Vehicle damage (X1) vs bodily injury (X2)")
+
+plot(Fx3, Fy, pch = 16, cex = 0.35,
+     xlab = "Empirical CDF of X3", ylab = "Empirical CDF of Y",
+     main = "Medical claim (Y) vs claims handling (X3)")
+dev.off()
+
+
+png("3scatters.png", width = 5400, height = 1600, res = 600)
+par(mfrow = c(1,3))
+plot(Fx1, Fy, pch = 16, cex = 0.35,
+     xlab = "Empirical CDF of X1", ylab = "Empirical CDF of Y",
+     main = "Medical claim (Y) vs vehicle damage (X1)")
+
+plot(Fx2, Fy, pch = 16, cex = 0.35,
+     xlab = "Empirical CDF of X2", ylab = "Empirical CDF of Y",
+     main = "Medical claim (Y) vs bodily injury (X2)")
+
+plot(Fx2, Fx1, pch = 16, cex = 0.35,
+     xlab = "Empirical CDF of X2", ylab = "Empirical CDF of X1",
+     main = "Vehicle damage (X1) vs bodily injury (X2)")
+
+```
+
+#### Table 2.1 {.unnumbered}
+
+The correlation and the corresponding $p$-value matrices are given by
+below:
+
+```{r, corr_p_helper_function}
+get_pmat_corr <- function(dat, method = c("pearson", "spearman", "kendall"),
+                          R = 500) {
+  # This function is used to get the p-values for testing correlation significance
+  # Input: a dataframe with all numerical columns
+  # output: p-value matrix of the choice of correlation
+  method <- match.arg(method)
+  
+  dat <- as.data.frame(dat)
+  pmat <- matrix(NA_real_, ncol(dat), ncol(dat))
+  colnames(pmat) <- rownames(pmat) <- colnames(dat)
+  
+  for (i in 1:(ncol(dat) - 1)) {
+    for (j in (i + 1):ncol(dat)) {
+      x <- dat[[i]]
+      y <- dat[[j]]
+      
+      keep <- complete.cases(x, y)
+      x <- x[keep]
+      y <- y[keep]
+      
+      pval <- if (method == "pearson") {
+        TOSTER::boot_cor_test(x, y, method = "pearson", null = 0, alternative = "two.sided", R = R)$p.value
+      } else {
+        TOSTER::boot_cor_test(x, y, method = method, null = 0, alternative = "two.sided", R = R)$p.value
+      }
+      
+      pmat[i, j] <- pval
+      pmat[j, i] <- pval
+    }
+  }
+  
+  diag(pmat) <- NA
+  pmat
+}
+```
+
+```{r, multi_line_corr}
+cor(multi_line_dat) # Pearson correlation
+get_pmat_corr(multi_line_dat, method = "pearson")
+
+cor(multi_line_dat, method = "spearman") # Spearman correlation
+get_pmat_corr(multi_line_dat, method = "spearman")
+
+cor(multi_line_dat, method = "kendall") # Kendall correlation
+get_pmat_corr(multi_line_dat, method = "kendall")
+```
+
+Here, as we can see the pairs $(X_1,X_2)$, $(X_1,Y)$, and $(X_2,Y)$ does
+not show any obvious pattern, suggesting independence. However, when we
+look at the scatter plot between $(X_1,X_2)$ coloured by $Y$, we can see
+that the value of $Y$ forms a diganoal pattern, i.e. knowing the value
+of $(X_1,X_2)$ provide information of $Y$, suggesting that they are not
+mutually independent. This raise one of the pitfall that correlation,
+and in general, thinking in pairwise dependence, can miss strutures
+where the dependence is considered jointly.
+
+#### Figure 2.4(a) {.unnumbered}
+
+```{r, multi_line_X1X2Y_scatter}
+# Scatterplot of the ranks of (X1, X2), each point coloured by the rank of Y
+plotRankColour(multi_line_dat, vars = c("X1", "X2"), varColour = "Y")
+```
+
+#### Figure 2.4(b) {.unnumbered}
+
+Static version:
+
+```{r, multi_line_X1X2Y_3D}
+# 3D scatterplot of the ranks of (X1, X2, Y), each point coloured by how
+# concentrated the points around it are: red = more than under mutual
+# independence, white = as under independence, blue = less
+plotConcentration3d(
+  multi_line_dat, "X1", "X2", "Y",
+  method = "concentration", colourScale = "absolute", pointSize = 0.5
+)
+```
+
+Interactive version (drag to rotate, scroll to zoom):
+
+```{r, multi_line_X1X2Y_3D_interactive}
+plotConcentration3dInteractive(
+  multi_line_dat, "X1", "X2", "Y",
+  method = "concentration", colourScale = "absolute"
+)
+```
+
+### Failure of the central limit theorem
+
+Another important implication of relying on pairwise dependence
+statistics is that, many of the actuarial modelling assumption relies on
+the assumption that the random variables are (mutually) independent and
+identically distributed. It is possible to construct a sequence of
+identical and pairwise independent random variables but not mutually
+independent. However, this cannot be detected through bivariate
+dependence statistics such as the correlation. And it is possible that
+the central limit theorem (CLT) fails for such a sequence of random
+variables.
+
+As illustrated by @avanzi2021counterexample and
+@beaulieu2021counterexamples, pairwise independence alone does not
+guarantee asymptotic normality. They construct a sequence
+$X_1,\ldots,X_n$ of pairwise independent, but not mutually independent,
+standard normal random variables such that the limiting distribution of
+\begin{equation}
+      \sqrt{n}\,\frac{1}{n}\sum_{i=1}^n X_i
+  \end{equation} coincides with that of the random variable
+\begin{equation}\label{eq:limit_dist}
+      S=\sqrt{1-r^2}\,Z+r\chi,
+  \end{equation} where $Z\sim N(0,1)$, $\chi$ is a standardised
+chi-squared random variable independent of $Z$, and $0<r^2<1$. The
+limiting distribution does not necessarily converge to the normal
+distribution, as the CLT suggests.
+
+#### Figure 2.5 {.unnumbered}
+
+```{r, failure_CLT}
+set.seed(123)
+
+# standardised chi-squared distribution with df = 1
+rchi_std <- function(n){
+  (rchisq(n, df = 1)-1)/sqrt(2)
+}
+
+# Limiting distribution
+rS <- function(n, r){
+  sqrt(1 - r^2) * rnorm(n) + r * rchi_std(n)
+}
+
+r_vals <- c(0.6, 0.8, 0.95)
+n <- 300000
+x_grid <- seq(-4, 8, length.out = 1000)
+
+samples <- lapply(r_vals, function(r) rS(n, r))
+densities <- lapply(samples, density,
+                    from = min(x_grid), to = max(x_grid),
+                    n = 1000)
+
+ymax <- max(
+  sapply(densities, function(d) max(d$y)),
+  max(dnorm(x_grid))
+)
+ymax <- 1.08 * ymax
+
+par(mfrow = c(1,2), mar = c(5,5,3,1))
+
+# plot PDF 
+plot(densities[[1]], type = "l", lwd = 2, col = 2,
+     main = "PDF", xlab = "x", ylab = "",
+     xlim = range(x_grid), ylim = c(0, ymax))
+
+for (i in 2:length(densities)) {
+  lines(densities[[i]], lwd = 2, col = i + 1, lty = i)
+}
+lines(x_grid, dnorm(x_grid), lwd = 2, col = 1)
+
+legend("topright",
+       legend = c(paste0("r = ", r_vals), "N(0,1)"),
+       col = c(2, 3, 4, 1),
+       lty = c(1, 2, 3, 1),
+       lwd = 2,
+       bty = "n")
+
+# plot CDF 
+plot(x_grid, ecdf(samples[[1]])(x_grid), type = "l", lwd = 2, col = 2,
+     main = "CDF", xlab = "x", ylab = "",
+     xlim = range(x_grid), ylim = c(0, 1))
+
+for (i in 2:length(samples)) {
+  lines(x_grid, ecdf(samples[[i]])(x_grid),
+        lwd = 2, col = i + 1, lty = i)
+}
+lines(x_grid, pnorm(x_grid), lwd = 2, col = 1)
+
+legend("bottomright",
+       legend = c(paste0("r = ", r_vals), "N(0,1)"),
+       col = c(2, 3, 4, 1),
+       lty = c(1, 2, 3, 1),
+       lwd = 2,
+       bty = "n")
+```
+
+# 3. Measuring strength of dependence
+
+In Sections 3 and 4 we illustrate how the distance-based dependence
+statistics can be computed in `R`.
+
+## 3.2 Hellinger correlation
+
+```{r, load_hellcor}
+library(HellCor) # this library is used to compute the Hellinger correlation
+```
+
+### 3.2.1 Definition
+
+The first distance-based dependence statistic introduced is called the
+Hellinger correlation. Intuitively it measures the difference between
+the copula density between the two (continuous univariate) variables and
+the independence copula density.
+
+#### Figure 3.1 {.unnumbered}
+
+```{r, hellcor_intuition}
+n <- 55
+eps <- 0.02
+u <- seq(eps, 1 - eps, length.out = n)
+v <- seq(eps, 1 - eps, length.out = n)
+grid <- expand.grid(u = u, v = v)
+
+# Independence density
+z_indep <- matrix(1, nrow = n, ncol = n)
+
+# Clayton copula density
+theta <- 5
+cop_clayton <- claytonCopula(param = theta, dim = 2)
+z_clayton <- matrix(
+  dCopula(as.matrix(grid), copula = cop_clayton),
+  nrow = n, ncol = n
+)
+z_sqrt <- sqrt(z_clayton)
+
+# Helper: build closed mesh for the gap
+# between z_low and z_high
+make_gap_mesh <- function(u, v, z_low, z_high) {
+  nu <- length(u)
+  nv <- length(v)
+  
+  # vertex indexing (0-based for plotly mesh3d)
+  idx_top <- function(i, j) (j - 1) * nu + i - 1
+  idx_bot <- function(i, j) nu * nv + (j - 1) * nu + i - 1
+  
+  # vertices
+  xg <- rep(u, times = nv)
+  yg <- rep(v, each = nu)
+  
+  x <- c(xg, xg)
+  y <- c(yg, yg)
+  z <- c(as.vector(z_high), as.vector(z_low))
+  
+  ii <- integer(0)
+  jj <- integer(0)
+  kk <- integer(0)
+  
+  add_tri <- function(a, b, c) {
+    ii <<- c(ii, a)
+    jj <<- c(jj, b)
+    kk <<- c(kk, c)
+  }
+  
+  # top and bottom faces
+  for (i in 1:(nu - 1)) {
+    for (j in 1:(nv - 1)) {
+      # top
+      a <- idx_top(i, j)
+      b <- idx_top(i + 1, j)
+      c <- idx_top(i, j + 1)
+      d <- idx_top(i + 1, j + 1)
+      add_tri(a, b, c)
+      add_tri(b, d, c)
+      
+      # bottom (reverse orientation)
+      a2 <- idx_bot(i, j)
+      b2 <- idx_bot(i + 1, j)
+      c2 <- idx_bot(i, j + 1)
+      d2 <- idx_bot(i + 1, j + 1)
+      add_tri(a2, c2, b2)
+      add_tri(b2, c2, d2)
+    }
+  }
+  
+  # wall at v = min(v)
+  for (i in 1:(nu - 1)) {
+    t1 <- idx_top(i, 1)
+    t2 <- idx_top(i + 1, 1)
+    b1 <- idx_bot(i, 1)
+    b2 <- idx_bot(i + 1, 1)
+    add_tri(t1, b1, t2)
+    add_tri(t2, b1, b2)
+  }
+  
+  # wall at v = max(v)
+  for (i in 1:(nu - 1)) {
+    t1 <- idx_top(i, nv)
+    t2 <- idx_top(i + 1, nv)
+    b1 <- idx_bot(i, nv)
+    b2 <- idx_bot(i + 1, nv)
+    add_tri(t1, t2, b1)
+    add_tri(t2, b2, b1)
+  }
+  
+  # wall at u = min(u)
+  for (j in 1:(nv - 1)) {
+    t1 <- idx_top(1, j)
+    t2 <- idx_top(1, j + 1)
+    b1 <- idx_bot(1, j)
+    b2 <- idx_bot(1, j + 1)
+    add_tri(t1, t2, b1)
+    add_tri(t2, b2, b1)
+  }
+  
+  # wall at u = max(u)
+  for (j in 1:(nv - 1)) {
+    t1 <- idx_top(nu, j)
+    t2 <- idx_top(nu, j + 1)
+    b1 <- idx_bot(nu, j)
+    b2 <- idx_bot(nu, j + 1)
+    add_tri(t1, b1, t2)
+    add_tri(t2, b1, b2)
+  }
+  
+  list(x = x, y = y, z = z, i = ii, j = jj, k = kk)
+}
+
+gap_mesh <- make_gap_mesh(u, v, z_indep, z_sqrt)
+
+surf_contours <- list(
+  x = list(show = TRUE, color = "black", width = 1),
+  y = list(show = TRUE, color = "black", width = 1),
+  z = list(show = FALSE)
+)
+
+# Plot
+p <- plot_ly()
+
+# LEFT: independence copula
+p <- add_surface(
+  p,
+  x = ~u, y = ~v, z = ~z_indep,
+  scene = "scene",
+  colorscale = list(c(0, 1), c("tomato", "tomato")),
+  showscale = FALSE,
+  opacity = 1,
+  contours = surf_contours,
+  name = "Independence density"
+)
+
+p <- add_surface(
+  p,
+  x = ~u, y = ~v, z = ~z_indep,
+  scene = "scene",
+  colorscale = list(c(0, 1), c("royalblue", "royalblue")),
+  showscale = FALSE,
+  opacity = 1,
+  contours = surf_contours,
+  name = "sqrt(c(u,v))"
+)
+
+# RIGHT: green filled gap first
+p <- add_trace(
+  p,
+  type = "mesh3d",
+  x = gap_mesh$x,
+  y = gap_mesh$y,
+  z = gap_mesh$z,
+  i = gap_mesh$i,
+  j = gap_mesh$j,
+  k = gap_mesh$k,
+  scene = "scene2",
+  color = "forestgreen",
+  opacity = 0.8,
+  flatshading = TRUE,
+  hoverinfo = "skip",
+  showlegend = FALSE
+)
+
+# RIGHT: red independence surface
+p <- add_surface(
+  p,
+  x = ~u, y = ~v, z = ~z_indep,
+  scene = "scene2",
+  colorscale = list(c(0, 1), c("tomato", "tomato")),
+  showscale = FALSE,
+  opacity = 1,
+  contours = surf_contours
+)
+
+# RIGHT: blue sqrt Clayton density
+p <- add_surface(
+  p,
+  x = ~u, y = ~v, z = ~z_sqrt,
+  scene = "scene2",
+  colorscale = list(c(0, 1), c("royalblue", "royalblue")),
+  showscale = FALSE,
+  opacity = 1,
+  contours = surf_contours
+)
+
+p <- layout(
+  p,
+  showlegend = FALSE,
+  scene = list(
+    domain = list(x = c(0.00, 0.48), y = c(0, 1)),
+    xaxis = list(title = "u"),
+    yaxis = list(title = "v"),
+    zaxis = list(title = "density", range = c(0, 6)),
+    camera = list(eye = list(x = 1.6, y = 1.6, z = 0.9))
+  ),
+  scene2 = list(
+    domain = list(x = c(0.52, 1.00), y = c(0, 1)),
+    xaxis = list(title = "u"),
+    yaxis = list(title = "v"),
+    zaxis = list(title = "density", range = c(0, 6)),
+    camera = list(eye = list(x = 1.6, y = 1.6, z = 0.9))
+  )
+)
+
+p
+```
+
+### 3.2.2 Illustrations
+
+#### 2020 birth and death rates {.unnumbered}
+
+```{r, birthdeath_hellcor}
+# Compute Hellinger correlation between death and birth rates
+birthdeath_hellCor = HellCor(worlddemographics$Birth.Rate.Pop,
+                             worlddemographics$Death.Rate.Pop,
+                             pval.comp = TRUE)
+
+birthdeath_hellCor$Hcor # computed Hellinger correlation
+birthdeath_hellCor$p.value # p-value with H_0: HellCor = 0
+```
+
+#### Table 3.1 {.unnumbered}
+
+```{r, multi_line_hellcor}
+vars <- c("X1", "X2", "X3", "Y")
+
+# compute Hellinger correlation for each pair of the claim variables
+# (once per pair; the diagonal is 1 by definition)
+hc_mat <- diag(length(vars))
+dimnames(hc_mat) <- list(vars, vars)
+for (i in 2:length(vars)) {
+  for (j in 1:(i - 1)) {
+    hc_mat[i, j] <- hc_mat[j, i] <-
+      HellCor(multi_line_dat[[vars[i]]], multi_line_dat[[vars[j]]])$Hcor
+  }
+}
+hc_mat
+```
+
+# 4. Testing independence assumptions
+
+## 4.2 Distance covariance
+
+```{r}
+library(dcov) # for distance covariance computation
+# library(energy)
+# Alternative library available. However we use dcov
+# as it provides a fast implementation of dcov when
+# the two random variables are one-dimensional.
+```
+
+### 4.2.1 Definition
+
+The next distance-based statistic is the distance covariance/distance
+correlation. It is computed by the distance between the joint and
+product of marginal charateristic functions between two random
+variables. We illustrate the intuition of distance covariance using the
+characteristic function between two normal distributions.
+
+#### Figure 4.1 {.unnumbered}
+
+```{r, dcov_intuition_clayton}
+set.seed(123)
+
+# Settings
+n <- 10000
+t0 <- 1
+s_grid <- seq(-4, 4, length.out = 500)
+
+# Gaussian marginals
+mu1 <- 0
+sd1 <- 1
+mu2 <- 0
+sd2 <- 1
+
+# Clayton parameter
+theta <- 5
+
+# Simulate Clayton-copula data
+clayton_cop <- claytonCopula(param = theta, dim = 2)
+U_dep <- rCopula(n, clayton_cop)
+
+X_dep <- qnorm(U_dep[, 1], mean = mu1, sd = sd1)
+Y_dep <- qnorm(U_dep[, 2], mean = mu2, sd = sd2)
+
+# Characteristic functions
+
+# empirical joint CF
+ecf_joint <- function(s, t, x, y) {
+  mean(exp(1i * (s * x + t * y)))
+}
+
+# theoretical Gaussian marginal CF
+phi_gauss <- function(u, mu = 0, sd = 1) {
+  exp(1i * mu * u - 0.5 * sd^2 * u^2)
+}
+
+# Left panel: independent case (theoretical)
+make_df_independent <- function(t0, s_grid, mu1, sd1, mu2, sd2) {
+  joint <- phi_gauss(s_grid, mu1, sd1) * phi_gauss(t0, mu2, sd2)
+  prod  <- phi_gauss(s_grid, mu1, sd1) * phi_gauss(t0, mu2, sd2)
+
+  data.frame(
+    s = s_grid,
+    joint = Re(joint),
+    prod  = Re(prod),
+    case  = factor("Independent", levels = c("Independent", "Clayton copula"))
+  ) %>%
+    mutate(
+      joint_above = joint >= prod,
+      green_ymin = ifelse(joint_above, prod, NA),
+      green_ymax = ifelse(joint_above, joint, NA),
+      red_ymin   = ifelse(!joint_above, joint, NA),
+      red_ymax   = ifelse(!joint_above, prod, NA)
+    )
+}
+
+# Right panel: Clayton copula case (empirical joint, theoretical product)
+make_df_clayton <- function(x, y, t0, s_grid, mu1, sd1, mu2, sd2) {
+  out <- lapply(s_grid, function(s) {
+    joint <- ecf_joint(s, t0, x, y)
+    prod  <- phi_gauss(s, mu1, sd1) * phi_gauss(t0, mu2, sd2)
+
+    data.frame(
+      s = s,
+      joint = Re(joint),
+      prod  = Re(prod)
+    )
+  }) %>% bind_rows()
+
+  out %>%
+    mutate(
+      case = factor("Clayton copula", levels = c("Independent", "Clayton copula")),
+      joint_above = joint >= prod,
+      green_ymin = ifelse(joint_above, prod, NA),
+      green_ymax = ifelse(joint_above, joint, NA),
+      red_ymin   = ifelse(!joint_above, joint, NA),
+      red_ymax   = ifelse(!joint_above, prod, NA)
+    )
+}
+
+plot_df <- bind_rows(
+  make_df_independent(t0, s_grid, mu1, sd1, mu2, sd2),
+  make_df_clayton(X_dep, Y_dep, t0, s_grid, mu1, sd1, mu2, sd2)
+)
+
+# Plot
+p <- ggplot(plot_df, aes(x = s)) +
+  geom_ribbon(
+    aes(ymin = green_ymin, ymax = green_ymax),
+    fill = "darkseagreen", alpha = 0.5
+  ) +
+  geom_ribbon(
+    aes(ymin = red_ymin, ymax = red_ymax),
+    fill = "darkseagreen", alpha = 0.35
+  ) +
+  geom_line(aes(y = joint, colour = "joint"), linewidth = 1) +
+  geom_line(aes(y = prod, colour = "product"), linewidth = 1) +
+  facet_wrap(~ case, nrow = 1) +
+  scale_colour_manual(
+    values = c("joint" = "#1f77b4", "product" = "#d62728"),
+    labels = c(
+      "joint"   = TeX(r'(Real part of $\varphi_{XY}(s,1)$)'),
+      "product" = TeX(r'(Real part of $\varphi_X(s)\varphi_Y(1)$)')
+    ),
+    name = NULL
+  ) +
+  labs(
+    x = TeX(r'($s$)'),
+    y = "Value"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    legend.position = "bottom",
+    strip.text = element_text(size = 12)
+  )
+
+p
+
+```
+
+### 4.2.2 Illustrations
+
+#### 2020 birth and death rates {.unnumbered}
+
+```{r, birthdeath_dcov}
+dcov::dcov(birth_raw, death_raw) # squared distance covariance
+dcov::dcor(birth_raw, death_raw) # squared distance correlation
+
+# permutation test with H_0: birth and death rates are independent,
+# using 5,000 permutations
+set.seed(123)
+dcov::dcor.test(birth_raw, death_raw, R = 5000)$p.val # p-value
+```
+
+#### Table 4.1 {.unnumbered}
+
+```{r, multi_line_dcov}
+vars <- c("X1", "X2", "X3", "Y")
+
+# squared distance covariance matrix
+dcov_mat <- outer(
+  vars, vars,
+  Vectorize(function(i, j) {
+    dcov::dcov(multi_line_dat[[i]], multi_line_dat[[j]])
+  })
+)
+
+# squared distance correlation matrix
+dcor_mat <- outer(
+  vars, vars,
+  Vectorize(function(i, j) {
+    dcov::dcor(multi_line_dat[[i]], multi_line_dat[[j]])
+  })
+)
+
+dimnames(dcov_mat) <- list(vars, vars)
+dimnames(dcor_mat) <- list(vars, vars)
+
+dcov_mat
+dcor_mat # Table 4.1
+```
+
+#### Table 4.2 {.unnumbered}
+
+```{r, multi_line_dcov_pvalues}
+# p-value matrix for the permutation test with H_0: the two variables are
+# independent (500 permutations). Each pair is tested once, and the result
+# is shown in both halves of the matrix.
+set.seed(123)
+dcov_p_mat <- matrix(NA_real_, length(vars), length(vars),
+                     dimnames = list(vars, vars))
+for (i in 2:length(vars)) {
+  for (j in 1:(i - 1)) {
+    dcov_p_mat[i, j] <- dcov_p_mat[j, i] <-
+      dcov::dcor.test(multi_line_dat[[vars[i]]], multi_line_dat[[vars[j]]])$p.val
+  }
+}
+
+dcov_p_mat
+```
+
+#### $(X_1, X_2)$ against $Y$ {.unnumbered}
+
+Distance covariance can also be used between a random vector and a
+random variable. Here we test the random vector $(X_1, X_2)$ against
+$Y$:
+
+```{r, multi_line_vector_dcov}
+X12 <- as.matrix(multi_line_dat[, c("X1", "X2")])
+
+dcov::dcov(X12, multi_line_dat$Y) # squared distance covariance
+dcov::dcor(X12, multi_line_dat$Y) # squared distance correlation
+
+# permutation test with H_0: (X1, X2) and Y are independent
+# (500 permutations)
+set.seed(123)
+dcov::dcor.test(X12, multi_line_dat$Y)$p.val # p-value
+```
+
+## 4.3 Joint distance covariance
+
+#### Figure 4.2 {.unnumbered}
+
+```{r, jdcov_tetrahedron}
+library(ggplot2)
+library(patchwork)
+
+# --------------------------
+# Vertex coordinates
+# --------------------------
+pts <- data.frame(
+  id = c("X1", "X2", "X3", "X4"),
+  x  = c(0.10, 0.78, 0.82, 0.46),
+  y  = c(0.18, 0.05, 0.50, 0.88)
+)
+
+# --------------------------
+# Label coordinates
+# move labels a bit further out
+# --------------------------
+lab_pts <- data.frame(
+  id    = c("X1", "X2", "X3", "X4"),
+  x_lab = c(0.04, 0.85, 0.9, 0.46),
+  y_lab = c(0.21, 0.035, 0.535, 0.925)
+)
+
+# --------------------------
+# Edges
+# --------------------------
+edges <- data.frame(
+  x    = c(0.10, 0.10, 0.10, 0.78, 0.78, 0.82),
+  y    = c(0.18, 0.18, 0.18, 0.05, 0.05, 0.50),
+  xend = c(0.78, 0.82, 0.46, 0.82, 0.46, 0.46),
+  yend = c(0.05, 0.50, 0.88, 0.50, 0.88, 0.88),
+  col  = c("#1f77b4", "#ff7f0e", "#2ca02c",
+           "#d62728", "#9467bd", "#8c564b")
+)
+
+# --------------------------
+# Lighter face colours
+# --------------------------
+faces_df <- rbind(
+  data.frame(face = "F1", x = c(0.10, 0.78, 0.82), y = c(0.18, 0.05, 0.50), fill = "#cfe8ff"),
+  data.frame(face = "F2", x = c(0.10, 0.78, 0.46), y = c(0.18, 0.05, 0.88), fill = "#ffe4c4"),
+  data.frame(face = "F3", x = c(0.10, 0.82, 0.46), y = c(0.18, 0.50, 0.88), fill = "#d8f0d2"),
+  data.frame(face = "F4", x = c(0.78, 0.82, 0.46), y = c(0.05, 0.50, 0.88), fill = "#eadcf8")
+)
+
+# --------------------------
+# Whole tetrahedron
+# --------------------------
+whole_df <- data.frame(
+  x = c(0.10, 0.78, 0.82, 0.46),
+  y = c(0.18, 0.05, 0.50, 0.88)
+)
+
+# darker grey
+volume_col <- "#5f5f5f"
+
+# --------------------------
+# Common styling
+# --------------------------
+base_theme <- theme_void() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 13),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+base_limits <- coord_equal(
+  xlim = c(0, 0.95),
+  ylim = c(0, 0.95),
+  expand = FALSE
+)
+
+# --------------------------
+# Panel 1: edges only
+# --------------------------
+p1 <- ggplot() +
+  geom_segment(
+    data = edges,
+    aes(x = x, y = y, xend = xend, yend = yend, colour = col),
+    linewidth = 1.4,
+    show.legend = FALSE
+  ) +
+  scale_colour_identity() +
+  geom_point(data = pts, aes(x, y), size = 3) +
+  geom_text(data = lab_pts, aes(x_lab, y_lab, label = id), fontface = "bold", size = 4.5) +
+  ggtitle("Edges: 2nd-order terms") +
+  base_limits +
+  base_theme
+
+# --------------------------
+# Panel 2: faces only
+# --------------------------
+p2 <- ggplot() +
+  geom_polygon(
+    data = faces_df,
+    aes(x, y, group = face, fill = fill),
+    alpha = 0.75,
+    colour = NA,
+    show.legend = FALSE
+  ) +
+  scale_fill_identity() +
+  geom_point(data = pts, aes(x, y), size = 3) +
+  geom_text(data = lab_pts, aes(x_lab, y_lab, label = id), fontface = "bold", size = 4.5) +
+  ggtitle("Faces: 3rd-order terms") +
+  base_limits +
+  base_theme
+
+# --------------------------
+# Panel 3: whole tetrahedron darker and less transparent
+# --------------------------
+p3 <- ggplot() +
+  geom_polygon(
+    data = whole_df,
+    aes(x, y),
+    fill = volume_col,
+    alpha = 0.96,
+    colour = "black",
+    linewidth = 1.0
+  ) +
+  geom_segment(
+    data = edges,
+    aes(x = x, y = y, xend = xend, yend = yend),
+    linewidth = 1.0,
+    colour = "black"
+  ) +
+  geom_point(data = pts, aes(x, y), size = 3) +
+  geom_text(data = lab_pts, aes(x_lab, y_lab, label = id), fontface = "bold", size = 4.5) +
+  ggtitle("Whole tetrahedron: 4th-order term") +
+  base_limits +
+  base_theme
+
+# --------------------------
+# Panel 4: JdCov = all combined
+# darker base and less transparent
+# --------------------------
+p4 <- ggplot() +
+  geom_polygon(
+    data = whole_df,
+    aes(x, y),
+    fill = volume_col,
+    alpha = 1,
+    colour = "black",
+    linewidth = 0.8
+  ) +
+  geom_polygon(
+    data = faces_df,
+    aes(x, y, group = face, fill = fill),
+    alpha = 0.4,
+    colour = NA,
+    show.legend = FALSE
+  ) +
+  scale_fill_identity() +
+  geom_segment(
+    data = edges,
+    aes(x = x, y = y, xend = xend, yend = yend, colour = col),
+    linewidth = 2.1,
+    show.legend = FALSE
+  ) +
+  scale_colour_identity() +
+  geom_point(data = pts, aes(x, y), size = 3.2) +
+  geom_text(data = lab_pts, aes(x_lab, y_lab, label = id), fontface = "bold", size = 4.5) +
+  ggtitle("JdCov: all orders combined") +
+  base_limits +
+  base_theme
+
+# --------------------------
+# Combine as 2 x 2
+# --------------------------
+fig <- wrap_plots(p1, p2, p3, p4, nrow = 1)
+print(fig)
+
+ggsave("jdcov1x4.png", fig, width = 16, height = 4.6, dpi = 300)
+```
+
+## 4.4 Illustrations
+
+#### Table 4.3 {.unnumbered}
+
+We test mutual independence of $(X_1, X_2, Y)$ and of
+$(X_1, X_2, X_3, Y)$ using the joint distance covariance bootstrap test
+of the `jdcov` package, with 1,000 bootstrap samples. The null
+hypothesis is that all listed variables are mutually independent. We use
+the U-statistic estimator (`stat.type = "U"`).
+
+```{r, joint_dcov_tests}
+#| cache: true
+library(jdcov)
+
+# jdcov expects a list of one-column matrices, one per variable
+jd_list <- function(data, cols) lapply(data[cols], as.matrix)
+
+jd_sets <- list(
+  "X1, X2, Y"     = c("X1", "X2", "Y"),
+  "X1, X2, X3, Y" = c("X1", "X2", "X3", "Y")
+)
+
+jd_results <- do.call(rbind, lapply(jd_sets, function(cols) {
+  set.seed(1)
+  unlist(jdcov.test(jd_list(multi_line_dat, cols),
+                    cc = 1, B = 1000, stat.type = "U", alpha = 0.05))
+}))
+colnames(jd_results) <- c("statistic", "crit.value", "p.value")
+jd_results
+```
+
+# 5. Visualising mutual dependence
+
+## 5.3 Concentration-based visualisation
+
+We illustrate the concentration-based visualisation using the wholesale
+customers dataset [@cardoso2013wholesale], which contains the annual
+spending of 440 clients of a wholesale distributor. We focus on annual
+spending on fresh products (`Fresh`), milk products (`Milk`), and
+detergents and paper products (`Detergents_Paper`). The visualisation
+functions are from our package `concenVis` (sourced from
+`vis_functions.R` at the top of this page).
+
+```{r, wholesale_data}
+# The dataset is downloaded from the UCI Machine Learning Repository the
+# first time this page is rendered, and saved in the data folder
+wholesale_file <- "data/wholesale_customers.csv"
+if (!file.exists(wholesale_file)) {
+  zip_file <- tempfile(fileext = ".zip")
+  download.file(
+    "https://archive.ics.uci.edu/static/public/292/wholesale+customers.zip",
+    zip_file, mode = "wb"
+  )
+  unzip_dir <- tempfile()
+  unzip(zip_file, exdir = unzip_dir)
+  file.copy(file.path(unzip_dir, "Wholesale customers data.csv"), wholesale_file)
+}
+wholesale <- read.csv(wholesale_file)
+dim(wholesale)
+```
+
+#### Figure 5.1 {.unnumbered}
+
+```{r, wholesale_rank_vs_concentration}
+#| fig-width: 12.5
+#| fig-height: 6
+figure_width <- 12.5  # inches, the same as fig-width above
+point_size <- 1       # the same point size in (a) and (b)
+view_theta <- -30     # the same viewing angle in (a) and (b): Fresh runs to
+view_phi <- 30        # the right, Milk to the back left
+par(cex.axis = 0.7)   # smaller tick numbers, so they don't crowd
+
+# Panel (b) has its colour bar to the right of its box, so panel (a) is made
+# narrower by the width of the colour bar, and the two boxes come out the
+# same size
+colour_bar_width <- .colourBarMarginInches(
+  "Concentration\nabsolute", c("Low", "Independence", "High"))
+left_width <- (figure_width - colour_bar_width + 0.2) / 2  # 0.2 = (a)'s right margin
+layout(matrix(1:2, nrow = 1), widths = c(left_width, figure_width - left_width))
+
+# (a) Conventional 3D rank scatterplot: the same ranks, view and axis labels
+# as panel (b), but plain black points with no concentration colouring
+wholesale_ranks <- prepare3d(wholesale, "Fresh", "Milk", "Detergents_Paper")$data
+old_par <- par(mar = c(4, 4, 2, 1), xpd = NA)
+pm <- persp(0:1, 0:1, matrix(NA, 2, 2), zlim = c(0, 1),
+            theta = view_theta, phi = view_phi,
+            xlab = "", ylab = "", zlab = "", ticktype = "detailed", border = NA)
+points(trans3d(wholesale_ranks$x, wholesale_ranks$y, wholesale_ranks$z, pm),
+       pch = 16, cex = point_size)
+.drawAxisLabels(pm, lapply(c("Fresh", "Milk", "Detergents_Paper"), .hatLabel))
+par(old_par)
+
+# (b) 3D rank scatterplot with concentration colouring
+plotConcentration3d(
+  wholesale, "Fresh", "Milk", "Detergents_Paper",
+  method = "concentration", colourScale = "absolute", pointSize = point_size,
+  theta = view_theta, phi = view_phi
+)
+```
+
+Interactive version of panel (b) (drag to rotate, scroll to zoom):
+
+```{r, wholesale_concentration_interactive}
+plotConcentration3dInteractive(
+  wholesale, "Fresh", "Milk", "Detergents_Paper",
+  method = "concentration", colourScale = "absolute", pointSize = 10
+)
+```
+
+### 5.3.5 Alternative visualisation using a fixed grid
+
+#### Figure 5.2 {.unnumbered}
+
+Static version:
+
+```{r, wholesale_grid}
+#| fig-width: 7
+#| fig-height: 6
+# The concentration is evaluated at the 8 x 8 x 8 = 512 points of a fixed
+# grid (levels 1/9, ..., 8/9 on each axis). Each grid point is coloured, and
+# also sized, by the concentration of the data around it.
+par(cex.axis = 0.7)
+plotConcentration3d(
+  wholesale, "Fresh", "Milk", "Detergents_Paper",
+  method = "grid", colourScale = "absolute", gridSize = 8,
+  pointSize = 3,              # size of the grid point with the highest concentration
+  minimumSizeFraction = 0.1,  # the smallest points are 10% of that size
+  theta = view_theta, phi = view_phi
+)
+```
+
+Interactive version:
+
+```{r, wholesale_grid_interactive}
+plotConcentration3dInteractive(
+  wholesale, "Fresh", "Milk", "Detergents_Paper",
+  method = "grid", colourScale = "absolute", gridSize = 8,
+  pointSize = 20,             # maximum point size
+  sizeByConcentration = TRUE,
+  minimumSizeFraction = 0.1
+)
+```
+
+# Appendix
+
+## Appendix H. Details of wholesale dataset
+
+#### Figure H.1 {.unnumbered}
+
+```{r, wholesale_pairwise}
+#| fig-width: 10
+#| fig-height: 6.5
+par(mfrow = c(2, 3), mar = c(4, 4, 1, 1), mgp = c(2.5, 0.8, 0))
+
+# Raw observations
+plot(wholesale$Detergents_Paper, wholesale$Fresh,
+     xlab = "Detergents and paper", ylab = "Fresh")
+plot(wholesale$Detergents_Paper, wholesale$Milk,
+     xlab = "Detergents and paper", ylab = "Milk")
+plot(wholesale$Milk, wholesale$Fresh,
+     xlab = "Milk", ylab = "Fresh")
+
+# Empirical CDF values (ranks)
+n_wholesale <- nrow(wholesale)
+u_detergents <- rank(wholesale$Detergents_Paper, ties.method = "max") / n_wholesale
+u_fresh <- rank(wholesale$Fresh, ties.method = "max") / n_wholesale
+u_milk <- rank(wholesale$Milk, ties.method = "max") / n_wholesale
+
+plot(u_detergents, u_fresh,
+     xlab = expression(hat(F)("Detergents and paper")),
+     ylab = expression(hat(F)(Fresh)), xlim = c(0, 1), ylim = c(0, 1))
+plot(u_detergents, u_milk,
+     xlab = expression(hat(F)("Detergents and paper")),
+     ylab = expression(hat(F)(Milk)), xlim = c(0, 1), ylim = c(0, 1))
+plot(u_milk, u_fresh,
+     xlab = expression(hat(F)(Milk)),
+     ylab = expression(hat(F)(Fresh)), xlim = c(0, 1), ylim = c(0, 1))
+```
+
+#### Table H.1 {.unnumbered}
+
+```{r, wholesale_pairwise_statistics}
+wholesale_pairs <- list(
+  "Detergents-Fresh" = c("Detergents_Paper", "Fresh"),
+  "Detergents-Milk"  = c("Detergents_Paper", "Milk"),
+  "Milk-Fresh"       = c("Milk", "Fresh")
+)
+
+set.seed(123) # for the permutation tests
+wholesale_stats <- sapply(wholesale_pairs, function(pair) {
+  x <- wholesale[[pair[1]]]
+  y <- wholesale[[pair[2]]]
+  c(
+    Pearson  = cor(x, y),
+    Kendall  = cor(x, y, method = "kendall"),
+    Spearman = cor(x, y, method = "spearman"),
+    # squared distance covariance (U-statistic)
+    dCov2    = dcov::dcov(x, y, type = "U"),
+    # permutation test with H_0: independence, using 5,000 permutations
+    p.value  = dcov::dcor.test(x, y, R = 5000)$p.val,
+    Hellinger = HellCor(x, y)$Hcor
+  )
+})
+signif(wholesale_stats, 4)
+```
+
+Joint distance covariance test of mutual independence among the three
+variables, using 1,000 bootstrap samples:
+
+```{r, wholesale_jdcov}
+#| cache: true
+set.seed(1)
+jdcov::jdcov.test(
+  lapply(wholesale[c("Detergents_Paper", "Fresh", "Milk")], as.matrix),
+  cc = 1, B = 1000, stat.type = "U", alpha = 0.05
+)
+```
+
+# Online supplementary material
+
+## S1. Limitations of rank-coloured scatterplots
+
+Let $U_1, U_2 \sim \mathrm{U}(0,1)$, $S \sim \mathrm{U}\{-1,+1\}$ and
+$J \sim \mathrm{U}\{0,1\}$ be mutually independent, and define
+$Z = \bigl(S(U_1 + U_2) + J/2\bigr) \bmod 1$. Then $U_1$, $U_2$ and $Z$
+are pairwise independent but not mutually independent.
+
+```{r, s1_data}
+set.seed(123)
+n_s1 <- 5000
+U1 <- runif(n_s1)
+U2 <- runif(n_s1)
+S  <- sample(c(-1, 1), n_s1, replace = TRUE)  # random sign
+J  <- sample(c(0, 1), n_s1, replace = TRUE)   # random shift by 0 or 1/2
+Z  <- (S * (U1 + U2) + J / 2) %% 1
+s1_dat <- data.frame(X1 = U1, X2 = U2, Z = Z)
+```
+
+#### Figure S1(a) {.unnumbered}
+
+```{r, s1_rank_colour}
+plotRankColour(s1_dat, c("X1", "X2"), "Z", pointSize = 0.8)
+```
+
+#### Figure S1(b) {.unnumbered}
+
+```{r, s1_3d}
+#| fig-width: 7
+#| fig-height: 6
+plotConcentration3d(
+  s1_dat, "X1", "X2", "Z",
+  method = "concentration", colourScale = "absolute", pointSize = 0.5,
+  theta = 45, phi = 10  # looks along the planes, which shows them edge-on
+)
+```
+
+## S2. Rank-coloured scatterplots for four-dimensional data
+
+Let $U_1, U_2, U_3 \overset{\text{iid}}{\sim} \mathrm{U}(0,1)$ and
+$U_4 = (U_1 + U_2 + U_3) \bmod 1$. Any three of $U_1, \dots, U_4$ are
+mutually independent, but the four variables are not.
+
+#### Figure S2 {.unnumbered}
+
+```{r, s2_4d}
+#| fig-width: 7
+#| fig-height: 6
+set.seed(123)
+n_s2 <- 3000
+U1 <- runif(n_s2)
+U2 <- runif(n_s2)
+U3 <- runif(n_s2)
+U4 <- (U1 + U2 + U3) %% 1
+s2_dat <- data.frame(U1, U2, U3, U4)
+
+plotRankColour(s2_dat, c("U1", "U2", "U3"), "U4",
+               theta = 45, phi = 15, pointSize = 0.6)
+```
+
+## S3. Concentration-based visualisation of the diabetes dataset
+
+We use body mass index (BMI), average blood pressure, and LTG (the
+logarithm of the serum triglyceride level) from the diabetes dataset of
+@efron2004least, available in the R package `lars`.
+
+```{r, diabetes_data}
+data(diabetes, package = "lars")
+health <- data.frame(
+  BMI = diabetes$x[, "bmi"],
+  BloodPressure = diabetes$x[, "map"],
+  Serum = diabetes$x[, "ltg"]
+)
+
+# Pearson correlations, for the pairs from left to right in Figure S3
+c(cor(health$BMI, health$Serum),
+  cor(health$BloodPressure, health$Serum),
+  cor(health$BMI, health$BloodPressure))
+```
+
+#### Figure S3 {.unnumbered}
+
+```{r, diabetes_pairwise}
+#| fig-width: 10
+#| fig-height: 6.5
+par(mfrow = c(2, 3))
+# Standardised observations
+plot(health$BMI, health$Serum)
+plot(health$BloodPressure, health$Serum)
+plot(health$BMI, health$BloodPressure)
+# Ranks
+plot(rank(health$BMI), rank(health$Serum))
+plot(rank(health$BloodPressure), rank(health$Serum))
+plot(rank(health$BMI), rank(health$BloodPressure))
+```
+
+#### Figure S4 {.unnumbered}
+
+Static version:
+
+```{r, diabetes_concentration}
+#| fig-width: 7
+#| fig-height: 6
+par(cex.axis = 0.7)
+plotConcentration3d(
+  health, "BMI", "BloodPressure", "Serum",
+  method = "concentration", colourScale = "absolute", theta = 45, phi = 20
+)
+```
+
+Interactive version:
+
+```{r, diabetes_concentration_interactive}
+plotConcentration3dInteractive(
+  health, "BMI", "BloodPressure", "Serum",
+  method = "concentration", colourScale = "absolute", pointSize = 10
+)
+```
+
+## S4. Concentration-based visualisation of the Spotify dataset
+
+We use popularity, danceability and energy from the Spotify tracks
+dataset [@reddy2026spotify], which is saved in the data folder. Tracks
+with a repeated track name, or with zero popularity, are removed.
+
+```{r, spotify_data}
+spotify <- read.csv("data/spotify_tracks.csv",
+                    stringsAsFactors = FALSE, check.names = FALSE)
+spotify <- spotify[!duplicated(spotify$track_name) & spotify$popularity > 0, ]
+spotify_vars <- c("danceability", "energy", "popularity")
+spotify <- spotify[complete.cases(spotify[, spotify_vars]), ]
+nrow(spotify)
+```
+
+#### Figure S5 {.unnumbered}
+
+```{r, spotify_pairwise}
+#| fig-width: 10
+#| fig-height: 6.5
+par(mfrow = c(2, 3))
+
+# Raw observations
+plot(spotify$danceability, spotify$energy, cex = 0.1,
+     xlab = "Danceability", ylab = "Energy")
+plot(spotify$danceability, spotify$popularity, cex = 0.1,
+     xlab = "Danceability", ylab = "Popularity")
+plot(spotify$popularity, spotify$energy, cex = 0.1,
+     xlab = "Popularity", ylab = "Energy")
+
+# Empirical CDF values (ranks)
+n_spotify <- nrow(spotify)
+plot(rank(spotify$danceability) / n_spotify, rank(spotify$energy) / n_spotify,
+     cex = 0.1, xlab = expression(hat(F)(Danceability)),
+     ylab = expression(hat(F)(Energy)))
+plot(rank(spotify$danceability) / n_spotify, rank(spotify$popularity) / n_spotify,
+     cex = 0.1, xlab = expression(hat(F)(Danceability)),
+     ylab = expression(hat(F)(Popularity)))
+plot(rank(spotify$popularity) / n_spotify, rank(spotify$energy) / n_spotify,
+     cex = 0.1, xlab = expression(hat(F)(Popularity)),
+     ylab = expression(hat(F)(Energy)))
+```
+
+Pairwise statistics, for the pairs from left to right in Figure S5:
+
+```{r, spotify_pairwise_statistics}
+#| cache: true
+spotify_pairs <- list(
+  "Danceability-Energy"     = c("danceability", "energy"),
+  "Danceability-Popularity" = c("danceability", "popularity"),
+  "Popularity-Energy"       = c("popularity", "energy")
+)
+
+set.seed(123) # for the permutation tests
+sapply(spotify_pairs, function(pair) {
+  x <- spotify[[pair[1]]]
+  y <- spotify[[pair[2]]]
+  c(
+    Pearson = cor(x, y),
+    dCov2   = dcov::dcov(x, y),  # squared distance covariance
+    # permutation test with H_0: independence, using 1,000 permutations
+    p.value = dcov::dcor.test(x, y, R = 1000)$p.val
+  )
+})
+
+# Hellinger correlation between danceability and energy, computed on a
+# random subsample of 1,000 tracks
+set.seed(1)
+spotify_sub <- spotify[sample(nrow(spotify), 1000), ]
+HellCor(spotify_sub$danceability, spotify_sub$energy)$Hcor
+```
+
+#### Figure S6(a) {.unnumbered}
+
+Static version:
+
+```{r, spotify_concentration}
+#| fig-width: 7
+#| fig-height: 6
+par(cex.axis = 0.7)
+plotConcentration3d(
+  spotify, "danceability", "energy", "popularity",
+  method = "concentration", colourScale = "absolute", pointSize = 0.3
+)
+```
+
+Interactive version:
+
+```{r, spotify_concentration_interactive}
+plotConcentration3dInteractive(
+  spotify, "danceability", "energy", "popularity",
+  method = "concentration", colourScale = "absolute", pointSize = 5
+)
+```
+
+#### Figure S6(b) {.unnumbered}
+
+Static version:
+
+```{r, spotify_grid}
+#| fig-width: 7
+#| fig-height: 6
+par(cex.axis = 0.7)
+plotConcentration3d(
+  spotify, "danceability", "energy", "popularity",
+  method = "grid", colourScale = "absolute", gridSize = 20,
+  pointSize = 2, minimumSizeFraction = 0.01
+)
+```
+
+Interactive version:
+
+```{r, spotify_grid_interactive}
+plotConcentration3dInteractive(
+  spotify, "danceability", "energy", "popularity",
+  method = "grid", colourScale = "absolute", gridSize = 20,
+  pointSize = 20,             # maximum point size
+  sizeByConcentration = TRUE,
+  minimumSizeFraction = 0.01
+)
+```
