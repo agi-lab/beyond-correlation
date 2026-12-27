@@ -1,5 +1,5 @@
 ---
-title: "Beyond pairwise correlation: capturing nonlinear and higher-order dependence with distance statistics"
+title: "Beyond Pairwise Correlation: Measuring, Testing and Visualising Nonlinear and Higher-Order Dependence"
 authors:
   - name: Benjamin Avanzi
     affiliation: Centre for Actuarial Studies, Department of Economics, University of Melbourne, Australia
