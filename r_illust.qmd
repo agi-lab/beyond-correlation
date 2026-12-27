@@ -70,6 +70,40 @@ p2 <- ggplot(worlddemographics_rank, aes(x = FDeath, y = FBirth)) +
 
 p1 + p2
 ```
+```{r}
+# The 9 highlight countries
+highlight_countries <- c(
+  "Nigeria", "Afghanistan", "Somalia",
+  "Algeria", "Guatemala", "Bhutan",
+  "Germany", "Japan", "Ukraine"
+)
+
+p1 <- ggplot(worlddemographics, aes(x = Death.Rate.Pop, y = Birth.Rate.Pop)) +
+  geom_point() +
+  geom_text(
+    data = subset(worlddemographics, Country %in% highlight_countries),
+    aes(label = Country), size = 2.5, vjust = -0.5, hjust = 0.5
+  ) +
+  labs(
+    x = "Death rate per 1000 individuals",
+    y = "Birth rate per 1000 individuals"
+  ) +
+  theme_minimal()
+
+p2 <- ggplot(worlddemographics_rank, aes(x = FDeath, y = FBirth)) +
+  geom_point() +
+  geom_text(
+    data = subset(worlddemographics_rank, Country %in% highlight_countries),
+    aes(label = Country), size = 2.5, vjust = -0.5, hjust = 0.5
+  ) +
+  labs(
+    x = "Rank of death rate per 1000 individuals",
+    y = "Rank of birth rate per 1000 individuals"
+  ) +
+  theme_minimal()
+
+p1 + p2
+```
 
 The corresponding correlation coefficients, and the corresponding $p$-values with the null hypothesis 
 $$
@@ -169,7 +203,7 @@ Fy  <- ecdf(multi_line_dat$Y)(multi_line_dat$Y)
 
 png("cross_pair_multiline_rank.png", width = 4800, height = 3200, res = 600)
 
-par(mfrow = c(2,2))
+par(mfrow = c(2, 2), mar = c(4, 4, 2, 1), oma = c(0, 0, 0, 0))
 plot(Fx1, Fy, pch = 16, cex = 0.35,
      xlab = "Empirical CDF of X1", ylab = "Empirical CDF of Y",
      main = "Medical claim (Y) vs vehicle damage (X1)")
@@ -185,6 +219,22 @@ plot(Fx2, Fx1, pch = 16, cex = 0.35,
 plot(Fx3, Fy, pch = 16, cex = 0.35,
      xlab = "Empirical CDF of X3", ylab = "Empirical CDF of Y",
      main = "Medical claim (Y) vs claims handling (X3)")
+dev.off()
+
+
+png("3scatters.png", width = 5400, height = 1600, res = 600)
+par(mfrow = c(1,3))
+plot(Fx1, Fy, pch = 16, cex = 0.35,
+     xlab = "Empirical CDF of X1", ylab = "Empirical CDF of Y",
+     main = "Medical claim (Y) vs vehicle damage (X1)")
+
+plot(Fx2, Fy, pch = 16, cex = 0.35,
+     xlab = "Empirical CDF of X2", ylab = "Empirical CDF of Y",
+     main = "Medical claim (Y) vs bodily injury (X2)")
+
+plot(Fx2, Fx1, pch = 16, cex = 0.35,
+     xlab = "Empirical CDF of X2", ylab = "Empirical CDF of X1",
+     main = "Vehicle damage (X1) vs bodily injury (X2)")
 dev.off()
 ```
 The correlation and the corresponding $p$-value matrices are given by below:
@@ -261,6 +311,14 @@ ggplot(multi_line_ECDF, aes(x = FX1, y = FX2, colour = FY)) +
     y = expression(hat(F)[X[2]](X[2]))
   ) + 
   theme_minimal()
+
+# ggplot(multi_line_ECDF, aes(x = FX1, y = FX2)) + 
+#   geom_point(size = 1.2, alpha = 0.8) + 
+#   labs(
+#     x = expression(hat(F)[X[1]](X[1])),
+#     y = expression(hat(F)[X[2]](X[2]))
+#   ) + 
+#   theme_minimal()
 ```
 
 ### Figure 2.4(b) {.unnumbered }
@@ -914,192 +972,21 @@ dcov_p_mat
 ## Illustrations using joint distance covariance/correlation
 The illustrations of the joint distance covariance involves model training and was done in `Python`. Refer to [this page](jdcov.qmd) for the specific code and results.
 
-## Illustrations using (partial) auto-distance correlation function
-Now we move on to one of the extensions of the distance covariance: auto-distance correlation function. This is used to detect non-linear serial dependence for a time seires between different lags. 
-```{r, time_series_library, output = FALSE, echo = FALSE}
-library(dCovTS) # for computing ADCF
-```
+```{r, multi-line_jdcov}
+library(jdcov)
 
-### S&P500 monthly log returns
-First we look at the S&P500 monthly log returns. At first, using ACF, we only see marginally significant or non-significant ACF for the log return, but the ACF for the squared log return are all significant for at least the first 20 lags, indicating non-linear serial dependence.
-```{r, sp500_time_series_read_data, warning = FALSE, output = FALSE}
-# Get S&P500 monthly log return
-getSymbols("^GSPC", src = "yahoo", from = "1926-01-01")
-price <- Cl(GSPC)
-ret <- monthlyReturn(price, type = "log")
-```
+multi_line_dat <- read.csv("data/multi_line_dat.csv")
 
-#### Figure 5.1 {.unnumbered }
-```{r, sp500_time_series, warning = FALSE}
-adf.test(ret) # test whether the return is stationary
+# jdcov wants a list of one-column matrices, one per variable
+jd_list <- function(data, cols) lapply(data[cols], as.matrix)
 
-# plot margin settings
-op <- par(
-  mfrow = c(2,2),
-  mar = c(4.5,4.5,3,1.5),
-  oma = c(0.5,0.5,0.5,0.5),
-  mgp = c(2.5,0.8,0),
-  cex.main = 1.15,
-  cex.axis = 0.9
-)
+sets <- list("X1, X2, Y"     = c("X1", "X2", "Y"),
+             "X1, X2, X3, Y" = c("X1", "X2", "X3", "Y"))
 
-par(op)
-
-# plot the time series and the corresponding ACF for 
-plot.ts(ret, main = "Monthly log returns", xlab = "Time", ylab = "", xaxt = "n")
-acf(ret, lag.max = 36, main = expression("ACF monthly log returns " ~ r[t]))
-plot.ts(ret^2, main = "Squared monthly log returns",
-        xlab = "Time", ylab = "", xaxt = "n")
-acf(ret^2, lag.max = 36, 
-    main = expression("ACF squared monthly log returns " ~ r[t]^2))
-```
-
-When we look at the ADCF, we detect the non-linear serial dependence with the monthly log returns.
-
-#### Figure 5.2 {.unnumbered }
-```{r, sp500_time_series_ADCF}
-# plot the auto-distance correlation of the S&P500 monthly log returns
-dCovTS::ADCFplot(ret, ylim = c(0,0.2), MaxLag = 36, 
-                 main = expression("ADCF of monthly log returns " ~ r[t]))
-```
-
-Next, we fit a GARCH(1,1) model to the S\&P500 monthly log return and check the ADCF for the (squared) standardised residuals.
-
-#### Figure 5.3 {.unnumbered }
-```{r}
-# GARCH(1,1), which is a benchmark model in  Awartani and Corradi (2005)
-
-# standard GARCH
-garch11 <- rugarch::ugarchspec(
-  variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
-  mean.model     = list(armaOrder = c(0, 0), include.mean = TRUE),
-  distribution.model = "std"
-)
-
-fit_garch11 <- ugarchfit(
-  spec = garch11,
-  data = ret,
-  solver = "hybrid",
-  fit.control = list(scale = 1)
-)
-
-show(fit_garch11)
-
-# standardized residuals
-z11 <- residuals(fit_garch11, standardize = TRUE)
-
-par(mfrow = c(1,2))
-# ADCF diagnostics
-dCovTS::ADCFplot(as.numeric(z11), MaxLag = 36, 
-                 main = "ADCF for standardised residuals")
-dCovTS::ADCFplot(as.numeric(z11)^2, MaxLag = 36,
-                 main = "ADCF for squared standardised residuals")
-```
-
-### Los Angeles County mortality data
-Here @shumway1988modeling collected weekly data on cardiovascular mortality (`cmort`), temperature (`tempr`), and pollutant particulates (`part`) for Los Angeles County over the period 1970--1979.
-
-#### Figure 5.4 {.unnumbered }
-```{r, LAmort_fit_VAR}
-# read data
-data(MortTempPart)
-
-x <- MortTempPart[, c("cmort", "tempr", "part")]
-x <- as.matrix(x)
-
-cmort_ts <- ts(MortTempPart$cmort) 
-tempr_ts <- ts(MortTempPart$tempr) 
-part_ts <- ts(MortTempPart$part) 
-
-# seasonal difference at lag 52
-x_seas <- diff(x, lag = 52)
-colnames(x_seas) <- c("cmort", "tempr", "part")
-
-cmort_seas <- ts(x_seas[, "cmort"], frequency = 52)
-tempr_seas <- ts(x_seas[, "tempr"], frequency = 52)
-part_seas  <- ts(x_seas[, "part"],  frequency = 52)
-
-# check stationarity for each of the time series
-adf.test(cmort_ts)
-adf.test(tempr_ts)
-adf.test(part_ts)
-
-# check stationarity again
-adf.test(cmort_seas, k = 20)
-adf.test(tempr_seas, k = 20)
-adf.test(part_seas, k = 20)
-
-# png("LAmort_ts.png", width = 6000, height = 5000, res = 800)
-# plot the three time series
-
-par(mfrow = c(3,2))
-plot(MortTempPart$cmort, type = "l",
-     main = "cmort",
-     xlab = "", ylab = "cmort")
-
-plot(cmort_seas, type = "l", 
-     main = "Seasonally differenced cmort", 
-     xlab = "", ylab = "cmort")
-
-plot(MortTempPart$tempr, type = "l",
-     main = "tempr",
-     xlab = "", ylab = "tempr")
-
-plot(tempr_seas, type = "l", 
-     main = "Seasonally differenced tempr", 
-     xlab = "", ylab = "tempr")
-
-plot(MortTempPart$part, type = "l",
-     main = "part",
-     xlab = "Time", ylab = "part")
-
-plot(part_seas,  type = "l", 
-     main = "Seasonally differenced part", 
-     xlab = "Time", ylab = "part")
-# dev.off()
-
-```
-
-First we look at the partial ADCF and check thee lagged cross-dependence between different variables. Here we can see many of the partial ADCF are significant across different lags for each pair of the variables, motivating the use of a dynamic multivariate model.
-
-#### Figure 5.5 {.unnumbered }
-```{r, LAmort_mADCF}
-png("mADCF_LA.png", width = 2000, height = 1600, res = 180)
-mADCFplot(MortTempPart, MaxLag = 10)
-dev.off()
-
-x_seas_ts <- ts(
-  cbind(cmort = cmort_seas,
-        tempr = tempr_seas,
-        part  = part_seas),
-  frequency = 52
-)
-# png("mADCF_LA_diff.png", width = 2000, height = 1600, res = 180)
-mADCFplot(x_seas_ts, MaxLag = 10)
-# dev.off()
-```
-
-Now we fit a VAR(2) model to the three time series and verify the fitness by checking the partial ADCF of the residuals. The (partial) ADCF is insignificant for most lags both within and across pairs of series, suggesting a good fit.
-
-#### Figure 5.6 {.unnumbered }
-```{r, LAmort_acf_residuals}
-VARselect(x_seas, lag.max = 10, type = "const")$selection
-
-# fit VAR with p=2
-fit_var <- VAR(x_seas_ts, p = 2, type = "const")
-summary(fit_var)
-
-E <- residuals(fit_var)
-
-op <- par(mfrow = c(3, 1), mar = c(4, 4, 2, 1))
-par(op)
-
-# check ACF of the residuals
-acf(E[, "cmort"], lag.max = 20, main = "ACF of VAR residuals: cmort")
-acf(E[, "tempr"], lag.max = 20, main = "ACF of VAR residuals: tempr")
-acf(E[, "part"],  lag.max = 20, main = "ACF of VAR residuals: part")
-
-# png("mADCF_LA_VAR_res.png", width = 2000, height = 1600, res = 180)
-mADCFplot(E, MaxLag = 10)
-# dev.off()
+results <- do.call(rbind, lapply(sets, function(cols) {
+  set.seed(1)
+  unlist(jdcov.test(jd_list(multi_line_dat, cols),
+                    cc = 1, B = 5000, stat.type = "U", alpha = 0.05))
+}))
+results
 ```
